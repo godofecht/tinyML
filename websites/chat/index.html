@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TinyML Chat</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="chat-container">
+        <header class="chat-header">
+            <div class="logo">
+                <img src="/assets/logo" alt="TinyML Logo">
+                <h1>TinyML Chat</h1>
+            </div>
+            <div class="status-indicator" id="status-indicator">
+                <span class="dot"></span>
+                <span class="text">Online</span>
+            </div>
+        </header>
+        
+        <div class="chat-messages" id="chat-messages">
+            <div class="message system">
+                <div class="message-content">
+                    Hello! I am the TinyML Transformer model. You can chat with me or train me.
+                </div>
+            </div>
+        </div>
+        
+        <div class="chat-controls">
+            <button id="train-btn" class="control-btn train-btn">
+                <span class="icon">⚙️</span> Train Model
+            </button>
+        </div>
+
+        <form class="chat-input-area" id="chat-form">
+            <input type="text" id="message-input" placeholder="Type your message..." autocomplete="off">
+            <button type="submit" class="send-btn">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+                    <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+                </svg>
+            </button>
+        </form>
+    </div>
+    <script src="app.js"></script>
+</body>
+</html>

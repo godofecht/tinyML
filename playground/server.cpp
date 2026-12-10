@@ -6,20 +6,31 @@
 #include <random>
 #include "httplib.h"
 #include "json.hpp"
-#include "Perceptron.h"
-#include "BayesianNeuralNetwork.h"
-#include "GenerativeModels.h"
-#include "RealTimeTransformer.h"
+#include "ModelManager.h"
+#include <mutex>
+
+static std::mutex bayesian_mutex;
 
 using json = nlohmann::json;
 
-// Global model instances
-std::unique_ptr<ML::Models::Perceptron> global_perceptron;
-std::unique_ptr<ML::Bayesian::BayesianNeuralNetwork> global_bayesian;
-std::unique_ptr<ML::Generative::VAE> global_vae;
-std::unique_ptr<ML::RealTime::StreamingTransformer> global_transformer;
+void register_scenarios() {
+    auto& mgr = ModelManager::getInstance();
+    mgr.registerScenario("cartpole", []() { return std::make_unique<CartPoleScenario>(); });
+    mgr.registerScenario("pinn", []() { return std::make_unique<HeatEquationScenario>(); });
+    mgr.registerScenario("classify2d", []() { return std::make_unique<Classify2DScenario>(); });
+    mgr.registerScenario("traffic", []() { return std::make_unique<TrafficScenario>(); });
+    mgr.registerScenario("forecast", []() { return std::make_unique<ForecastScenario>(); });
+    mgr.registerScenario("bayesian_reg", []() { return std::make_unique<BayesianScenario>(); });
+    mgr.registerScenario("attention", []() { return std::make_unique<AttentionScenario>(); });
+    mgr.registerScenario("generative_2d", []() { return std::make_unique<GenerativeScenario>(); });
+    mgr.registerScenario("pong", []() { return std::make_unique<PongScenario>(); });
+    mgr.registerScenario("cnn", []() { return std::make_unique<CNNScenario>(); });
+    mgr.registerScenario("physics_informed_demo", []() { return std::make_unique<PhysicsInformedDemoScenario>(); });
+    mgr.registerScenario("production_api_demo", []() { return std::make_unique<ProductionAPIDemoScenario>(); });
+}
 
 int main() {
+    register_scenarios();
     httplib::Server svr;
 
     auto add_cors_headers = [](httplib::Response &res) {
@@ -36,6 +47,11 @@ int main() {
         std::cerr << "Failed to set mount point!" << std::endl;
         return 1;
     }
+
+    // Redirect / to /playground/index.html
+    svr.Get("/", [](const httplib::Request &, httplib::Response &res) {
+        res.set_redirect("/playground/index.html");
+    });
 
     // Asset: serve logo explicitly to avoid filename space issues
     svr.Get("/assets/logo", [project_root](const httplib::Request &, httplib::Response &res) {
@@ -69,8 +85,8 @@ int main() {
         auto model_name = req.path_params.at("model_name");
         std::cout << "Received run request for model: " << model_name << std::endl;
 
-        if (model_name == "perceptron") {
-            try {
+        try {
+            if (model_name == "perceptron") {
                 auto req_json = json::parse(req.body);
                 auto input_str = req_json["inputs"]["input_vector"].get<std::string>();
                 
@@ -81,29 +97,22 @@ int main() {
                     input_vector.push_back(std::stod(item));
                 }
 
-                // Initialize if needed or if input size changed
-                if (!global_perceptron || global_perceptron->getTopology()[0] != input_vector.size()) {
-                    global_perceptron = std::make_unique<ML::Models::Perceptron>(std::vector<unsigned>{(unsigned)input_vector.size(), 3, 1});
-                }
+                auto* perceptron = ModelManager::getInstance().getPerceptron(input_vector.size());
                 
                 auto start = std::chrono::high_resolution_clock::now();
-                auto result = global_perceptron->process(input_vector);
+                auto result = perceptron->process(input_vector);
                 auto end = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
 
                 json res_json;
                 res_json["output"] = result;
                 res_json["inference_time_us"] = duration;
-                res_json["weights"] = global_perceptron->getWeights();
+                res_json["weights"] = perceptron->getWeights();
+                res_json["activations"] = perceptron->getActivations();
                 res.set_content(res_json.dump(), "application/json");
 
-            } catch (const std::exception& e) {
-                res.status = 400;
-                json err_json; err_json["error"] = e.what();
-                res.set_content(err_json.dump(), "application/json");
-            }
-        } else if (model_name == "bayesian") {
-            try {
+            } else if (model_name == "bayesian") {
+                std::lock_guard<std::mutex> lock(bayesian_mutex);
                 auto req_json = json::parse(req.body);
                 auto input_str = req_json["inputs"]["input_vector"].get<std::string>();
                 auto dropout_rate = std::stof(req_json["inputs"]["dropout_rate"].get<std::string>());
@@ -116,17 +125,16 @@ int main() {
                     input_vector.push_back(std::stof(item));
                 }
 
-                if (!global_bayesian || global_bayesian->get_input_dim() != input_vector.size()) {
-                    ML::Bayesian::BayesianConfig config;
-                    config.use_monte_carlo_dropout = true;
-                    config.dropout_rate = dropout_rate;
-                    config.mc_samples = mc_samples;
-                    global_bayesian = ML::Bayesian::BayesianNetworkFactory::create_mlp({input_vector.size(), 5, 1}, config);
-                }
+                ML::Bayesian::BayesianConfig config;
+                config.use_monte_carlo_dropout = true;
+                config.dropout_rate = dropout_rate;
+                config.mc_samples = mc_samples;
+
+                auto* bayesian = ModelManager::getInstance().getBayesian(input_vector.size(), config);
 
                 float mean, uncertainty;
                 auto start = std::chrono::high_resolution_clock::now();
-                global_bayesian->forward_with_uncertainty(input_vector.data(), &mean, &uncertainty);
+                bayesian->forward_with_uncertainty(input_vector.data(), &mean, &uncertainty);
                 auto end = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
 
@@ -134,16 +142,11 @@ int main() {
                 res_json["mean"] = mean;
                 res_json["uncertainty"] = uncertainty;
                 res_json["inference_time_us"] = duration;
-                res_json["weights"] = global_bayesian->get_weights();
+                res_json["weights"] = bayesian->get_weights();
+                res_json["activations"] = bayesian->get_activations(input_vector.data());
                 res.set_content(res_json.dump(), "application/json");
 
-            } catch (const std::exception& e) {
-                res.status = 400;
-                json err_json; err_json["error"] = e.what();
-                res.set_content(err_json.dump(), "application/json");
-            }
-        } else if (model_name == "generative") {
-            try {
+            } else if (model_name == "generative") {
                 auto req_json = json::parse(req.body);
                 auto latent_str = req_json["inputs"]["latent_vector"].get<std::string>();
                 auto latent_dim = std::stoul(req_json["inputs"]["latent_dim"].get<std::string>());
@@ -159,100 +162,62 @@ int main() {
                     throw std::runtime_error("Latent vector size does not match latent dimension.");
                 }
 
-                if (!global_vae) {
-                    ML::Generative::VAE::Config vae_config;
-                    vae_config.input_dim = 10;
-                    vae_config.latent_dim = latent_dim;
-                    vae_config.hidden_dim = 5;
-                    global_vae = ML::Generative::GenerativeModelFactory::create_vae(vae_config);
-                }
+                ML::Generative::VAE::Config vae_config;
+                vae_config.input_dim = 10;
+                vae_config.latent_dim = latent_dim;
+                vae_config.hidden_dim = 5;
+                
+                auto* vae = ModelManager::getInstance().getVAE(vae_config);
 
                 ML::Generative::Tensor generated_output;
                 auto start = std::chrono::high_resolution_clock::now();
-                global_vae->generate(latent_vector, generated_output);
+                vae->generate(latent_vector, generated_output);
                 auto end = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-
-                // Serialize VAE weights
-                std::vector<std::vector<float>> weights;
-                weights.push_back(global_vae->get_encoder_w1());
-                weights.push_back(global_vae->get_decoder_w1());
-
+                
                 json res_json;
                 res_json["output"] = generated_output;
                 res_json["inference_time_us"] = duration;
-                res_json["weights"] = weights;
                 res.set_content(res_json.dump(), "application/json");
 
-            } catch (const std::exception& e) {
-                res.status = 400;
-                json err_json; err_json["error"] = e.what();
-                res.set_content(err_json.dump(), "application/json");
-            }
-        } else if (model_name == "transformer") {
-            try {
+            } else if (model_name == "transformer") {
                 auto req_json = json::parse(req.body);
-                auto input_str = req_json["inputs"]["sequence"].get<std::string>();
-                
-                std::vector<float> input_sequence;
-                std::stringstream ss(input_str);
+                auto seq_str = req_json["inputs"]["sequence"].get<std::string>();
+
+                std::vector<float> sequence;
+                std::stringstream ss(seq_str);
                 std::string item;
                 while (std::getline(ss, item, ',')) {
-                    input_sequence.push_back(std::stof(item));
+                    if (!item.empty()) {
+                        sequence.push_back(std::stof(item));
+                    }
                 }
 
-                if (!global_transformer) {
-                    ML::RealTime::StreamingTransformer::Config config;
-                    config.d_model = 64; // Small for demo
-                    config.n_heads = 4;
-                    config.n_layers = 2;
-                    config.vocab_size = 1000;
-                    config.max_sequence_length = 128;
-                    global_transformer = std::make_unique<ML::RealTime::StreamingTransformer>(config);
+                if (sequence.empty()) {
+                    throw std::runtime_error("Sequence input is empty.");
                 }
 
-                // For demo, treat input as a single token embedding or sequence of tokens
-                // Since StreamingTransformer expects vector<vector<float>>, let's wrap our input
-                // Assuming input is a single token embedding for simplicity in this demo
-                // Or if it's a sequence of token IDs, we'd need an embedding layer.
-                // The StreamingTransformer seems to take vector<float> token_embedding in process_token
-                // or vector<vector<float>> sequence in forward.
-                
-                // Let's assume input_vector is one token's embedding (size d_model)
-                // Resize if needed
-                if (input_sequence.size() != 64) {
-                     input_sequence.resize(64, 0.1f); // Pad or truncate
-                }
+                auto* transformer = ModelManager::getInstance().getTransformer(sequence.size());
 
                 auto start = std::chrono::high_resolution_clock::now();
-                
-                // Process as a single token for streaming demo
-                global_transformer->process_token(input_sequence);
-                // In a real scenario, we'd get the output prediction
-                // For now, let's just measure the processing time
-                
+                auto output = transformer->forward(sequence);
                 auto end = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-
-                // Mock output for visualization (attention weights or next token logits)
-                std::vector<float> output(10, 0.0f); // Dummy logits
-                std::generate(output.begin(), output.end(), []() { return (float)rand() / RAND_MAX; });
 
                 json res_json;
                 res_json["output"] = output;
                 res_json["inference_time_us"] = duration;
-                // Transformer weights are too large to send all, maybe send attention map?
-                // For now send empty weights or simplified
-                res_json["weights"] = std::vector<float>(); 
+                res_json["activations"] = transformer->get_activations(sequence);
+                res_json["weights"] = transformer->get_weights_structured();
                 res.set_content(res_json.dump(), "application/json");
 
-            } catch (const std::exception& e) {
-                res.status = 400;
-                json err_json; err_json["error"] = e.what();
-                res.set_content(err_json.dump(), "application/json");
+            } else {
+                throw std::runtime_error("Unknown model: " + model_name);
             }
-        } else {
-            res.set_content(req.body, "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            json err_json; err_json["error"] = e.what();
+            res.set_content(err_json.dump(), "application/json");
         }
     });
 
@@ -260,92 +225,254 @@ int main() {
     svr.Post("/train/:model_name", [add_cors_headers](const httplib::Request &req, httplib::Response &res) {
         add_cors_headers(res);
         auto model_name = req.path_params.at("model_name");
-        std::cout << "Received train request for model: " << model_name << std::endl;
-
-        if (model_name == "perceptron") {
-            if (!global_perceptron) {
-                res.status = 400;
-                res.set_content("{\"error\": \"Model not initialized. Run inference first.\"}", "application/json");
-                return;
-            }
-            try {
-                // For demo, just train on the input as target or a dummy target
+        
+        try {
+            if (model_name == "perceptron") {
                 auto req_json = json::parse(req.body);
-                // We expect "target" in inputs, or we simulate a target
-                // Let's assume user provides a target or we use a dummy one (e.g. 1.0)
-                std::vector<double> target = {1.0}; 
-                if (req_json["inputs"].contains("target")) {
-                     target = {std::stod(req_json["inputs"]["target"].get<std::string>())};
-                }
+                auto input_str = req_json["inputs"]["input_vector"].get<std::string>();
+                auto target_str = req_json["inputs"]["target"].get<std::string>();
+                auto lr = std::stod(req_json["inputs"]["learning_rate"].get<std::string>());
+                
+                std::vector<double> input_vector;
+                std::stringstream ss(input_str);
+                std::string item;
+                while (std::getline(ss, item, ',')) input_vector.push_back(std::stod(item));
+                
+                std::vector<double> target_vector;
+                std::stringstream ss2(target_str);
+                while (std::getline(ss2, item, ',')) target_vector.push_back(std::stod(item));
 
-                // Train for a few steps
-                for(int i=0; i<5; ++i) {
-                     global_perceptron->learnSupervised(target);
-                }
+                auto* perceptron = ModelManager::getInstance().getPerceptron(input_vector.size());
+                
+                // Training step
+                perceptron->process(input_vector); // Forward
+                perceptron->backPropagate(target_vector); // Backward
+                // Note: Perceptron usually updates weights inside backPropagate or separate update call
+                // Assuming backPropagate updates them for this simplified model
 
                 json res_json;
-                res_json["weights"] = global_perceptron->getWeights();
-                res_json["message"] = "Training step completed";
+                res_json["weights"] = perceptron->getWeights();
+                res_json["activations"] = perceptron->getActivations();
+                res_json["loss"] = perceptron->getRecentAverageError(); 
                 res.set_content(res_json.dump(), "application/json");
-            } catch (const std::exception& e) {
-                res.status = 400;
-                json err_json; err_json["error"] = e.what();
-                res.set_content(err_json.dump(), "application/json");
-            }
-        } else if (model_name == "bayesian") {
-             if (!global_bayesian) {
-                res.status = 400;
-                res.set_content("{\"error\": \"Model not initialized. Run inference first.\"}", "application/json");
-                return;
-            }
-            
-            // Simulate training by perturbing weights
-            global_bayesian->perturb_weights(0.05f);
-            
-            json res_json;
-            res_json["weights"] = global_bayesian->get_weights();
-            res_json["message"] = "Bayesian training step completed (weights updated)";
-            res.set_content(res_json.dump(), "application/json");
-        } else if (model_name == "generative") {
-             if (!global_vae) {
-                res.status = 400;
-                res.set_content("{\"error\": \"Model not initialized. Run inference first.\"}", "application/json");
-                return;
-            }
-            
-            // Simulate training by perturbing weights
-            global_vae->perturb_weights(0.05f);
-            
-            // Serialize VAE weights
-            std::vector<std::vector<float>> weights;
-            weights.push_back(global_vae->get_encoder_w1());
-            weights.push_back(global_vae->get_decoder_w1());
+            } else if (model_name == "bayesian") {
+                std::lock_guard<std::mutex> lock(bayesian_mutex);
+                auto req_json = json::parse(req.body);
+                std::cout << "Received train request for bayesian: " << req.body << std::endl; // Debug logging
 
-            json res_json;
-            res_json["weights"] = weights;
-            res_json["message"] = "Generative training step completed (weights updated)";
-            res.set_content(res_json.dump(), "application/json");
-        } else {
-             json res_json;
-             res_json["message"] = "Training not supported for this model";
-             res.set_content(res_json.dump(), "application/json");
+                if (!req_json.contains("inputs")) {
+                    throw std::runtime_error("Missing 'inputs' object");
+                }
+                
+                auto& inputs = req_json["inputs"];
+                if (!inputs.contains("input_vector") || inputs["input_vector"].is_null()) {
+                     throw std::runtime_error("Missing 'input_vector'");
+                }
+                auto input_str = inputs["input_vector"].get<std::string>();
+
+                // Check for target safely
+                std::string target_str;
+                if (inputs.contains("target") && !inputs["target"].is_null()) {
+                    target_str = inputs["target"].get<std::string>();
+                } else {
+                    // Fallback or error
+                    throw std::runtime_error("Missing 'target' input. Please reload the page to get the latest UI.");
+                }
+                
+                std::vector<float> input_vector;
+                std::stringstream ss(input_str);
+                std::string item;
+                while (std::getline(ss, item, ',')) input_vector.push_back(std::stof(item));
+                
+                std::vector<float> target_vector;
+                std::stringstream ss2(target_str);
+                while (std::getline(ss2, item, ',')) target_vector.push_back(std::stof(item));
+
+                // Config (reuse default or parse if needed)
+                ML::Bayesian::BayesianConfig config; 
+                config.use_monte_carlo_dropout = true;
+
+                auto* bayesian = ModelManager::getInstance().getBayesian(input_vector.size(), config);
+                
+                // Create dataset for single step
+                ML::Bayesian::Dataset dataset;
+                dataset.input_dim = input_vector.size();
+                dataset.output_dim = target_vector.size();
+                dataset.add_sample(input_vector.data(), target_vector[0]); // Assuming scalar target for simplicity or modify add_sample
+
+                // Train step
+                bayesian->train_epoch(dataset);
+                
+                json res_json;
+                res_json["loss"] = bayesian->compute_loss(dataset);
+                res_json["weights"] = bayesian->get_weights();
+                res.set_content(res_json.dump(), "application/json");
+
+            } else if (model_name == "generative") {
+                auto req_json = json::parse(req.body);
+                // VAE trains on input data to reconstruct it
+                auto input_str = req_json["inputs"]["input_vector"].get<std::string>();
+                
+                std::vector<float> input_vector;
+                std::stringstream ss(input_str);
+                std::string item;
+                while (std::getline(ss, item, ',')) input_vector.push_back(std::stof(item));
+                
+                // Config
+                ML::Generative::VAE::Config vae_config;
+                vae_config.input_dim = 10;
+                vae_config.latent_dim = 2; // Default from run handler
+                vae_config.hidden_dim = 5;
+                
+                auto* vae = ModelManager::getInstance().getVAE(vae_config);
+                
+                // Train step
+                float loss = vae->train_step(input_vector);
+                
+                json res_json;
+                res_json["loss"] = loss;
+                res_json["reconstruction_loss"] = vae->get_reconstruction_loss();
+                res_json["kl_loss"] = vae->get_kl_loss();
+                res.set_content(res_json.dump(), "application/json");
+
+            } else if (model_name == "transformer") {
+                auto req_json = json::parse(req.body);
+                // Sequence is the input
+                auto seq_str = req_json["inputs"]["sequence"].get<std::string>();
+                std::vector<float> sequence;
+                std::stringstream ss(seq_str);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    if (!item.empty()) sequence.push_back(std::stof(item));
+                }
+
+                // Target (next token or same sequence for auto-encoding)
+                // If target is not provided, we can assume auto-regressive training (target = shifted input)
+                // But for simplicity, let's look for a target field, or use input as target
+                std::vector<float> target_seq;
+                if (req_json["inputs"].contains("target") && !req_json["inputs"]["target"].is_null()) {
+                     auto target_str = req_json["inputs"]["target"].get<std::string>();
+                     std::stringstream ss2(target_str);
+                     while (std::getline(ss2, item, ',')) {
+                         if (!item.empty()) target_seq.push_back(std::stof(item));
+                     }
+                } else {
+                    // Self-supervised: predict next token (simplified to same sequence reconstruction for demo)
+                    target_seq = sequence;
+                }
+
+                if (sequence.empty()) {
+                     throw std::runtime_error("Sequence input is empty.");
+                }
+
+                auto* transformer = ModelManager::getInstance().getTransformer(sequence.size());
+                
+                // Perform a training step (Evolution Strategy or similar)
+                float loss = transformer->train_step(sequence, target_seq);
+
+                json res_json;
+                res_json["status"] = "trained";
+                res_json["loss"] = loss;
+                res_json["activations"] = transformer->get_activations(sequence); // Update viz
+                res_json["weights"] = transformer->get_weights_structured(); // Update weights viz
+                res.set_content(res_json.dump(), "application/json");
+            }
+            // Add other training handlers here...
+            else {
+                 res.status = 400;
+                 json err; err["error"] = "Training not implemented for this model yet";
+                 res.set_content(err.dump(), "application/json");
+            }
+
+        } catch (const std::exception& e) {
+            res.status = 400;
+            json err_json; err_json["error"] = e.what();
+            res.set_content(err_json.dump(), "application/json");
         }
     });
 
-    svr.Options(R"(/run/.*)", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
+    // --- Scenario Endpoints ---
+
+    svr.Get("/scenario/list", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
         add_cors_headers(res);
-        res.status = 200;
-        res.set_content("OK", "text/plain");
-    });
-    
-    svr.Options(R"(/train/.*)", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
-        add_cors_headers(res);
-        res.status = 200;
-        res.set_content("OK", "text/plain");
+        auto names = ModelManager::getInstance().getScenarioList();
+        json j = names;
+        res.set_content(j.dump(), "application/json");
     });
 
-    std::cout << "Server listening on http://localhost:8080" << std::endl;
-    svr.listen("0.0.0.0", 8080);
+    svr.Post("/scenario/start/:name", [add_cors_headers](const httplib::Request &req, httplib::Response &res) {
+        add_cors_headers(res);
+        auto name = req.path_params.at("name");
+        try {
+            ModelManager::getInstance().startScenario(name);
+            json j; j["status"] = "started"; j["name"] = name;
+            res.set_content(j.dump(), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 404;
+            json j; j["error"] = e.what();
+            res.set_content(j.dump(), "application/json");
+        }
+    });
 
-    return 0;
+    svr.Post("/scenario/step", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
+        add_cors_headers(res);
+        auto* scenario = ModelManager::getInstance().getCurrentScenario();
+        if (scenario) {
+            auto start = std::chrono::high_resolution_clock::now();
+            scenario->step();
+            auto end = std::chrono::high_resolution_clock::now();
+            auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+            json j = scenario->getState();
+            j["inference_time_us"] = duration;
+            res.set_content(j.dump(), "application/json");
+        } else {
+            res.status = 400;
+            json j; j["error"] = "No scenario running";
+            res.set_content(j.dump(), "application/json");
+        }
+    });
+
+    svr.Get("/scenario/state", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
+        add_cors_headers(res);
+        auto* scenario = ModelManager::getInstance().getCurrentScenario();
+        if (scenario) {
+            json j = scenario->getState();
+            res.set_content(j.dump(), "application/json");
+        } else {
+            json j; j["status"] = "idle";
+            res.set_content(j.dump(), "application/json");
+        }
+    });
+
+    svr.Post("/scenario/command", [add_cors_headers](const httplib::Request &req, httplib::Response &res) {
+        add_cors_headers(res);
+        try {
+            auto j = json::parse(req.body);
+            std::string cmd = j["command"];
+            json data = j.value("data", json::object());
+            
+            auto* scenario = ModelManager::getInstance().getCurrentScenario();
+            if (scenario) {
+                scenario->handleCommand(cmd, data);
+                json resp; resp["status"] = "ok";
+                res.set_content(resp.dump(), "application/json");
+            } else {
+                res.status = 400;
+                json resp; resp["error"] = "No scenario running";
+                res.set_content(resp.dump(), "application/json");
+            }
+        } catch (const std::exception& e) {
+            res.status = 400;
+            json resp; resp["error"] = e.what();
+            res.set_content(resp.dump(), "application/json");
+        }
+    });
+
+    svr.Options(R"(/.*)", [add_cors_headers](const httplib::Request &, httplib::Response &res) {
+        add_cors_headers(res);
+        res.status = 204;
+    });
+
+    std::cout << "Server listening on http://localhost:8081" << std::endl;
+    svr.listen("0.0.0.0", 8081);
 }

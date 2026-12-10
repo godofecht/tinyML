@@ -8,7 +8,7 @@
 </head>
 <body>
     <header class="app-header">
-        <img src="/assets/logo" alt="tinyML logo" class="brand-logo">
+        <img src="assets/logo.png" alt="tinyML logo" class="brand-logo">
         <h1>Playground</h1>
     </header>
     <main>
@@ -19,14 +19,22 @@
                     <!-- Models will be dynamically populated here -->
                 </ul>
             </div>
+
+            <div class="sidebar-section">
+                <h2>Scenarios</h2>
+                <ul id="scenario-list">
+                    <!-- Scenarios will be dynamically populated here -->
+                </ul>
+            </div>
             
             <div class="sidebar-section controls-section">
                 <h2 id="current-model-title">Select a Model</h2>
                 <div id="model-description"></div>
                 <div id="input-area"></div>
-                <div class="button-group" style="display: flex; gap: 10px; margin-top: 15px;">
-                    <button id="run-button" style="display:none; flex: 1;">Run Inference</button>
-                    <button id="train-button" style="display:none; flex: 1; background-color: #28a745;">Train Step</button>
+                <div class="button-group" style="display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
+                    <button id="run-button" style="display:none; flex: 1; min-width: 120px;">Run Inference</button>
+                    <button id="train-button" style="display:none; flex: 1; min-width: 120px; background-color: #28a745;">Train Step</button>
+                    <button id="loop-train-button" style="display:none; flex: 1; min-width: 120px; background-color: #ffc107; color: #000;">Loop Train</button>
                 </div>
             </div>
         </aside>
@@ -61,7 +69,14 @@
               </div>
 
               <div class="card benchmark-card">
-                <h3>Performance Benchmark (Latency in µs)</h3>
+                <h3 id="loss-title">Training Loss</h3>
+                <div class="chart-container">
+                  <canvas id="loss-chart" aria-label="Training loss history" role="img"></canvas>
+                </div>
+              </div>
+
+              <div class="card benchmark-card">
+                <h3 id="benchmark-title">Performance Benchmark (Latency in µs)</h3>
                 <div class="chart-container">
                   <canvas id="benchmark-chart" aria-label="Performance benchmark visualization" role="img"></canvas>
                 </div>
